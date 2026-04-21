@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
 import warnings
 from functools import partial
 from itertools import repeat
@@ -365,11 +364,7 @@ def parse_and_combine_datasets(
     all_same_tarred_status = all(t == tarred_status[0] for t in tarred_status)
     if not all_same_tarred_status:
         if propagate_attrs["force_map_dataset"] or propagate_attrs["force_iterable_dataset"]:
-            logging.warning(
-                f"Not all datasets in the group have the same tarred status, using provided force_map_dataset "
-                f"({propagate_attrs['force_map_dataset']}) and force_iterable_dataset "
-                f"({propagate_attrs['force_iterable_dataset']}) to determine the final tarred status."
-            )
+            pass
         else:
             raise ValueError(
                 "Mixing tarred and non-tarred datasets is not supported when neither force_map_dataset "
@@ -418,7 +413,6 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
         if config.get("cuts_path") is not None:
             warnings.warn("Note: lhotse.cuts_path will be ignored because lhotse.shar_path was provided.")
         if isinstance(config.shar_path, (str, Path)):
-            logging.info(f"Initializing Lhotse Shar CutSet (tarred) from a single data source: '{config.shar_path}'")
             cuts = CutSet.from_shar(
                 **_resolve_shar_inputs(config.shar_path, metadata_only),
                 shuffle_shards=True,
@@ -430,10 +424,6 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
         elif isinstance(config.shar_path, Sequence):
             # Multiple datasets in Lhotse Shar format: we will dynamically multiplex them
             # with probability approximately proportional to their size
-            logging.info(
-                "Initializing Lhotse Shar CutSet (tarred) from multiple data sources with a weighted multiplexer. "
-                "We found the following sources and weights: "
-            )
             cutsets = []
             weights = []
             for item in config.shar_path:
@@ -460,7 +450,6 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                         seed=shard_seed,
                         slice_length=config.get("slice_length", None),
                     )
-                logging.info(f"- {path=} {weight=}")
                 cutsets.append(cs)
                 weights.append(weight)
 
@@ -1035,10 +1024,6 @@ def read_nemo_manifest(config) -> tuple[CutSet, bool]:
     notar_kwargs = {"metadata_only": metadata_only}
     is_tarred = config.get("tarred_audio_filepaths") is not None
     if isinstance(config.manifest_filepath, (str, Path)):
-        logging.info(
-            f"""Initializing Lhotse CutSet from a single NeMo manifest 
-            (is_tarred={is_tarred}): '{config.manifest_filepath}'"""
-        )
         if is_tarred and not metadata_only:
             cuts = CutSet(
                 LazyNeMoTarredIterator(
@@ -1067,11 +1052,6 @@ def read_nemo_manifest(config) -> tuple[CutSet, bool]:
         # Format option 3:
         #   i.e., NeMo concatenated dataset
         #   Assume it's [path1, path2, ...] (while tarred_audio_filepaths in the same format).
-        logging.info(
-            f"""Initializing Lhotse CutSet from multiple NeMo manifest 
-            (is_tarred={is_tarred}) sources with a weighted multiplexer.
-            We found the following sources and weights: """
-        )
         cutsets = []
         weights = []
         tar_paths = config.tarred_audio_filepaths if is_tarred else repeat((None,))
@@ -1110,7 +1090,6 @@ def read_nemo_manifest(config) -> tuple[CutSet, bool]:
                     f"We got: '{manifest_info}'"
                 )
                 weight = manifest_info[1]
-            logging.info(f"- {manifest_path=} {weight=}")
             # [optional] When we have a limit on the number of open streams,
             #   split the manifest to individual shards if applicable.
             #   This helps the multiplexing achieve closer data distribution

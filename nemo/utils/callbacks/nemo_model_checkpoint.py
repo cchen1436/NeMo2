@@ -532,8 +532,12 @@ class NeMoModelCheckpoint(ModelCheckpoint):
             exists = self._fs.exists(filepath)
         else:
             exists = self._fs.exists(filepath) or (check_dist_ckpt and self._fs.exists(ckpt_to_dir(filepath)))
-
-        return trainer.strategy.broadcast(exists)
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+            exists_tensor = torch.tensor([1 if exists else 0], dtype=torch.int32, device=device)
+            torch.distributed.broadcast(exists_tensor, src=0)
+            return bool(exists_tensor.item())
+        return exists
 
     def _save_checkpoint(self, trainer: 'lightning.pytorch.Trainer', filepath: str) -> None:  # noqa: F821
         # barrier_after=True, so all ranks continue after the unfinished checkpoint marker is placed.

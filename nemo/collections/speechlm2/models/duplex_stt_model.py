@@ -313,9 +313,36 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
                     checkpoint_state = torch.load(checkpoint_path, map_location='cpu')
             elif os.path.isdir(checkpoint_path):
                 logging.info(f"Loading from HuggingFace format directory: {checkpoint_path}")
-                pretrained_model = self.__class__.from_pretrained(checkpoint_path)
-                checkpoint_state = pretrained_model.state_dict()
-                del pretrained_model
+                from safetensors import safe_open
+
+                target_state = self.perception.state_dict()
+                loaded_keys = []
+                skipped_keys = []
+
+                with safe_open(os.path.join(checkpoint_path, "model.safetensors"), framework="pt", device="cpu") as f:
+                    for key in f.keys():
+                        if not key.startswith("perception."):
+                            continue
+                        target_key = key.replace("perception.", "", 1)
+                        if target_key in target_state:
+                            tensor = f.get_tensor(key)
+                            if target_state[target_key].shape == tensor.shape:
+                                target_state[target_key].copy_(tensor)
+                                loaded_keys.append(target_key)
+                            else:
+                                skipped_keys.append(target_key)
+                            del tensor
+                        else:
+                            skipped_keys.append(target_key)
+
+                logging.info(
+                    f"Loaded {len(loaded_keys)} perception tensors from HuggingFace checkpoint directory"
+                )
+                if skipped_keys:
+                    logging.warning(
+                        f"Skipped {len(skipped_keys)} perception tensors due to missing keys or shape mismatch"
+                    )
+                return
             else:
                 checkpoint_state = torch.load(checkpoint_path, weights_only=False, map_location='cpu')['state_dict']
 
@@ -334,9 +361,33 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
                     checkpoint_state = torch.load(checkpoint_path, map_location='cpu')
             elif os.path.isdir(checkpoint_path):
                 logging.info(f"Loading from HuggingFace format directory: {checkpoint_path}")
-                pretrained_model = self.__class__.from_pretrained(checkpoint_path)
-                checkpoint_state = pretrained_model.state_dict()
-                del pretrained_model
+                from safetensors import safe_open
+
+                model_state_dict = self.state_dict()
+                loaded_keys = []
+                skipped_keys = []
+
+                with safe_open(os.path.join(checkpoint_path, "model.safetensors"), framework="pt", device="cpu") as f:
+                    for key in f.keys():
+                        if key in model_state_dict:
+                            tensor = f.get_tensor(key)
+                            if model_state_dict[key].shape == tensor.shape:
+                                model_state_dict[key].copy_(tensor)
+                                loaded_keys.append(key)
+                            else:
+                                skipped_keys.append(key)
+                            del tensor
+                        else:
+                            skipped_keys.append(key)
+
+                logging.info(
+                    f"Loaded {len(loaded_keys)} tensors from HuggingFace checkpoint directory without recursive from_pretrained()"
+                )
+                if skipped_keys:
+                    logging.warning(
+                        f"Skipped {len(skipped_keys)} tensors due to missing keys or shape mismatch"
+                    )
+                return
             else:
                 checkpoint_state = torch.load(checkpoint_path, weights_only=False, map_location='cpu')['state_dict']
 
@@ -500,17 +551,6 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
 
     def prepare_inputs(self, batch: dict, include_asr_loss: bool = True):     
 
-        # if self.cfg.get('debug', False):
-        #     import soundfile as sf
-        #     import os
-        #     output_dir = "/lustre/fsw/portfolios/llmservice/users/kevinhu/debug"
-        #     os.makedirs(output_dir, exist_ok=True)
-        #     wav_path = os.path.join(output_dir, f"{batch['sample_id'][0]}_clean.wav")
-        #     # Try best to select a valid sampling rate from config or fallback
-        #     sample_rate = self.cfg.get('source_sample_rate', 16000)
-        #     src_audio_np = batch["source_audio"][0].detach().cpu().numpy()
-        #     sf.write(wav_path, src_audio_np, sample_rate)
-        #     print(f"Wrote batch 0 source_audio to {wav_path}")
 
         # Apply augmentations in order: noise -> room IR -> mic IR -> codec
         # Each augmentation has its own independent condition and flag
@@ -578,17 +618,6 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
                     codec_settings,
                 )
 
-        # if self.cfg.get('debug', False):
-        #     import soundfile as sf
-        #     import os
-        #     output_dir = "/lustre/fsw/portfolios/llmservice/users/kevinhu/debug"
-        #     os.makedirs(output_dir, exist_ok=True)
-        #     wav_path = os.path.join(output_dir, f"{batch['sample_id'][0]}.wav")
-        #     sample_rate = self.cfg.get('source_sample_rate', 16000)
-        #     src_audio_np = batch["source_audio"][0].detach().cpu().numpy()
-        #     sf.write(wav_path, src_audio_np, sample_rate)
-        #     print(f"Wrote batch 0 source_audio to {wav_path}")
-        #     import pdb; pdb.set_trace()
 
         
         source_encoded, source_encoded_lens, asr_emb = self.perception(
@@ -813,13 +842,27 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
                             asr_labels.unsqueeze(-1) == self.user_eos_id, eos_weight,
                             text_weight
                         )
-                    )
+                        )
                 )
+
+        effective_io_lens = source_encoded_lens - 1
+        fc_max_total_tokens = self.cfg.get("max_fc_total_tokens", None) if "agent_fc_bos_id" in batch else None
+        if fc_max_total_tokens is not None:
+            fc_max_total_tokens = int(fc_max_total_tokens)
+            if fc_max_total_tokens > 0 and input_embeds.shape[1] > fc_max_total_tokens:
+                input_embeds = input_embeds[:, :fc_max_total_tokens, :]
+                text_labels = text_labels[:, :fc_max_total_tokens]
+                loss_scale = loss_scale[:, :fc_max_total_tokens, :]
+                seq_mask = seq_mask[:, :fc_max_total_tokens, :]
+                effective_io_lens = torch.clamp(effective_io_lens, max=fc_max_total_tokens)
+                if compute_asr_for_batch:
+                    asr_labels = asr_labels[:, :fc_max_total_tokens]
+                    asr_loss_scale = asr_loss_scale[:, :fc_max_total_tokens, :]
 
         ans = {
             "input_embeds": input_embeds,
-            "input_lens": source_encoded_lens - 1,
-            "output_lens": source_encoded_lens - 1,
+            "input_lens": effective_io_lens,
+            "output_lens": effective_io_lens,
             "text_labels": text_labels,
             "loss_scale": loss_scale,
             "seq_mask": seq_mask,
@@ -839,6 +882,7 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
             self.trainer.optimizers[0].param_groups[0]['lr'] if self._trainer is not None else 0)}
 
         if batch["audio_data"] is not None:
+            is_fc_batch = "agent_fc_bos_id" in batch["audio_data"]
             # Determine whether to include ASR loss for this batch
             # ASR data (nemo_tarred_to_duplex) always includes ASR loss
             # Other data includes ASR loss with probability predict_user_text_prob
@@ -904,7 +948,6 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
                         print("Stacked asr_labels and asr_loss_scale for first batch (up to 500 steps):")
                         print(stacked[:500].int())
                         import pdb; pdb.set_trace()
-                    print(f'asr_loss: {asr_loss}')
 
                 with torch.no_grad():
                     predicted_tokens = torch.argmax(text_logits, dim=-1)  # (B, T)
@@ -1002,30 +1045,80 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
     def on_train_epoch_start(self) -> None:
         pass
 
+    def _should_log_val_bleu_metrics(self) -> bool:
+        return self.cfg.get("log_val_bleu_metrics", True)
+
+    def _should_log_val_turn_taking_metrics(self) -> bool:
+        return self.cfg.get("log_val_turn_taking_metrics", True)
+
+    def _should_log_val_src_text_metrics(self) -> bool:
+        return self.predict_user_text and self.cfg.get("log_val_src_text_metrics", True)
+
     def on_validation_epoch_start(self) -> None:
         self.results_logger = ResultsLogger(self.validation_save_path).reset()
-        self.bleu = BLEU().reset()
+        self.bleu = BLEU().reset() if self._should_log_val_bleu_metrics() else None
 
-        self.turn_taking_metrics = TurnTakingMetrics(
-            eos_token_id=self.tokenizer.text_to_ids('$')[0],
-            bos_token_id=self.text_bos_id,
-            tolerance=13,
-            latency_multiplier=0.08
-        ).reset()
+        self.turn_taking_metrics = None
+        if self._should_log_val_turn_taking_metrics():
+            self.turn_taking_metrics = TurnTakingMetrics(
+                eos_token_id=self.tokenizer.text_to_ids('$')[0],
+                bos_token_id=self.text_bos_id,
+                tolerance=13,
+                latency_multiplier=0.08
+            ).reset()
 
-        if self.predict_user_text:
+        self.src_bleu = None
+        self.src_wer = None
+        self.empty_user_text = None
+        if self._should_log_val_src_text_metrics():
             self.src_bleu = BLEU().reset()
             self.src_wer = TextWER().reset()
             self.empty_user_text = EmptyTextMetric().reset()
 
-        self.fc_acc = None  # Initialized lazily from first FC batch
-        self.fc_fp = None   # Initialized lazily from first FC batch
+        self.fc_acc = FCAccMetrics(
+            fc_bos_id=self.agent_fc_bos_id,
+            fc_eos_id=self.agent_fc_eos_id,
+        ).reset()
+        self.fc_fp = FCFalsePositiveMetric(
+            fc_bos_id=self.agent_fc_bos_id,
+            fc_eos_id=self.agent_fc_eos_id,
+        ).reset()
+
+    def _expected_fc_validation_dataset_names(self) -> list[str]:
+        try:
+            datasets = self.trainer.datamodule.cfg.validation_ds.datasets
+        except Exception:
+            return []
+
+        names = []
+        for name, dataset_cfg in datasets.items():
+            if not hasattr(dataset_cfg, "get"):
+                continue
+            input_cfg = dataset_cfg.get("input_cfg")
+            if input_cfg is None:
+                continue
+            if isinstance(input_cfg, dict):
+                input_cfg = [input_cfg]
+            elif not isinstance(input_cfg, (list, tuple)):
+                try:
+                    input_cfg = list(input_cfg)
+                except Exception:
+                    input_cfg = [input_cfg]
+            for source_cfg in input_cfg:
+                if not hasattr(source_cfg, "get"):
+                    continue
+                tags = source_cfg.get("tags") or {}
+                if tags.get("s2s_duplex_function_calling", False):
+                    names.append(name)
+                    break
+        return names
 
     def on_validation_epoch_end(self, prefix="val") -> None:
-        bleu = self.bleu.compute()
-        for k, m in bleu.items():
-            if "qa" not in k and "mmsu" not in k:
-                self.log(f"{prefix}_{k}", m.to(self.device), on_epoch=True, sync_dist=True)
+        if self.bleu is not None:
+            bleu = self.bleu.compute()
+            for k, m in bleu.items():
+                if "qa" not in k and "mmsu" not in k:
+                    self.log(f"{prefix}_{k}", m.to(self.device), on_epoch=True, sync_dist=True)
 
         acc_metrics = self.results_logger.compute_and_save()
 
@@ -1037,11 +1130,12 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
                 self.log(f"{prefix}_{name}_mcq_acc", result_dict['mcq_acc'].to(self.device), on_epoch=True,
                          sync_dist=True)
 
-        turn_taking_metrics = self.turn_taking_metrics.compute()
-        for k, m in turn_taking_metrics.items():
-            self.log(f"{prefix}_{k}", m.to(self.device), on_epoch=True, sync_dist=True)
+        if self.turn_taking_metrics is not None:
+            turn_taking_metrics = self.turn_taking_metrics.compute()
+            for k, m in turn_taking_metrics.items():
+                self.log(f"{prefix}_{k}", m.to(self.device), on_epoch=True, sync_dist=True)
 
-        if self.predict_user_text:
+        if self.src_bleu is not None:
             src_bleu = self.src_bleu.compute()
             for k, m in src_bleu.items():
                 self.log(f"{prefix}_src_{k}", m.to(self.device), on_epoch=True, sync_dist=True)
@@ -1054,13 +1148,21 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
 
         if hasattr(self, 'fc_acc') and self.fc_acc is not None:
             fc_metrics = self.fc_acc.compute()
-            for k, m in fc_metrics.items():
+            for name in self._expected_fc_validation_dataset_names():
+                fc_metrics.setdefault(f"fc_acc_precision_{name}", torch.tensor(0.0))
+                fc_metrics.setdefault(f"fc_acc_recall_{name}", torch.tensor(0.0))
+            for k in sorted(fc_metrics.keys()):
+                m = fc_metrics[k]
                 self.log(f"{prefix}_{k}", m.to(self.device), on_epoch=True, sync_dist=True)
             logging.info(f"[FC metrics] {', '.join(f'{prefix}_{k}={m.item():.4f}' for k, m in fc_metrics.items())}")
 
         if hasattr(self, 'fc_fp') and self.fc_fp is not None:
             fc_fp_metrics = self.fc_fp.compute()
-            for k, m in fc_fp_metrics.items():
+            for name in self._expected_fc_validation_dataset_names():
+                fc_fp_metrics.setdefault(f"fc_fp_rate_{name}", torch.tensor(0.0))
+                fc_fp_metrics.setdefault(f"fc_fp_acc_{name}", torch.tensor(0.0))
+            for k in sorted(fc_fp_metrics.keys()):
+                m = fc_fp_metrics[k]
                 self.log(f"{prefix}_{k}", m.to(self.device), on_epoch=True, sync_dist=True)
             logging.info(f"[FC FP metrics] {', '.join(f'{prefix}_{k}={m.item():.4f}' for k, m in fc_fp_metrics.items())}")
 
@@ -1272,21 +1374,11 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
 
             # FC accuracy metrics BEFORE force-write (measures raw model predictions)
             if "agent_fc_eos_id" in dataset_batch and "agent_fc_bos_id" in dataset_batch and results["tokens_text"] is not None:
-                if self.fc_acc is None:
-                    self.fc_acc = FCAccMetrics(
-                        fc_bos_id=self.agent_fc_bos_id,
-                        fc_eos_id=self.agent_fc_eos_id,
-                    ).reset()
                 self.fc_acc.update(
                     name=name,
                     target_tokens=dataset_batch["target_tokens"],
                     pred_tokens=results["tokens_text"],
                 )
-                if self.fc_fp is None:
-                    self.fc_fp = FCFalsePositiveMetric(
-                        fc_bos_id=self.agent_fc_bos_id,
-                        fc_eos_id=self.agent_fc_eos_id,
-                    ).reset()
                 self.fc_fp.update(
                     name=name,
                     target_tokens=dataset_batch["target_tokens"],
@@ -1297,9 +1389,10 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
             if dataset_batch.get("include_post_fc_res", False) and dataset_batch.get("fc_post_res_tokens") is not None:
                 self._force_write_post_fc_response(results, dataset_batch)
 
-            self.bleu.update(name=name, refs=dataset_batch["target_texts"], hyps=results["text"])
+            if self.bleu is not None:
+                self.bleu.update(name=name, refs=dataset_batch["target_texts"], hyps=results["text"])
 
-            if "source_tokens" in dataset_batch and results["tokens_text"] is not None:
+            if self.turn_taking_metrics is not None and "source_tokens" in dataset_batch and results["tokens_text"] is not None:
                 self.turn_taking_metrics.update(
                     name=name,
                     source_tokens=dataset_batch["source_tokens"],
@@ -1333,7 +1426,7 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
                 import re
                 results["text"] = [re.sub(r"<\|.*?\|>", "", s).strip() for s in results["text"]]
 
-            if self.predict_user_text:
+            if self.src_bleu is not None and self.predict_user_text:
                 src_text_clean = [s.replace("^", " ").replace("$", " ") for s in results["src_text"]]
                 self.src_bleu.update(name=name, refs=dataset_batch["source_texts"], hyps=src_text_clean)
                 self.src_wer.update(name=name, refs=dataset_batch["source_texts"], hyps=src_text_clean)
@@ -2616,4 +2709,3 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
             logging.info(f"Error loading model state_dict !! Retrying with partial initialization!")
             model_dict = set_model_dict_for_partial_init(state_dict, self.state_dict())
             return super().load_state_dict(model_dict, strict=False)
-

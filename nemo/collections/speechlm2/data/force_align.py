@@ -137,11 +137,23 @@ class ForceAligner:
         
         audio_tensors = []
         texts = []
+        valid_user_supervisions = []
+        skipped_zero_duration = 0
         
         for i, (supervision, cut) in enumerate(zip(user_supervisions, user_cuts)):
-            start_time = supervision.start
-            duration = supervision.duration
-            
+            start_time = max(0.0, float(supervision.start))
+            duration = float(supervision.duration)
+            remaining_duration = max(0.0, float(cut.duration) - start_time)
+            duration = min(duration, remaining_duration)
+
+            if duration <= 0.0:
+                skipped_zero_duration += 1
+                logging.warning(
+                    f"Skipping zero-duration user supervision during force alignment: "
+                    f"cut_id={cut.id}, start={supervision.start}, duration={supervision.duration}, cut_duration={cut.duration}"
+                )
+                continue
+
             user_cut = cut.truncate(offset=start_time, duration=duration)
             
             audio = user_cut.load_audio()
@@ -166,27 +178,32 @@ class ForceAligner:
             
             audio_tensors.append(audio)
             texts.append(self._strip_timestamps(supervision.text))
-        
+            valid_user_supervisions.append(supervision)
+
+        if not audio_tensors:
+            logging.warning(
+                "All user supervisions were skipped before force alignment. "
+                "Keeping cuts with original text."
+            )
+            return cuts
+
         alignments_batch = self._wav2vec2_batch_align_tensors(audio_tensors, texts)
         
         success_count = 0
         failed_count = 0
         for i, alignment_result in enumerate(alignments_batch):
             if alignment_result is not None:
-                original_text = user_supervisions[i].text
+                original_text = valid_user_supervisions[i].text
                 timestamped_text = self._convert_wav2vec2_alignment_to_timestamped_text(alignment_result, original_text)
-                if random.random() < 0.1:
-                    print(f'original_text: {original_text}')
-                    print(f'timestamped_text: {timestamped_text}')
-                user_supervisions[i].text = timestamped_text
+                valid_user_supervisions[i].text = timestamped_text
                 success_count += 1
             else:
                 failed_count += 1
         
-        if failed_count > 0:
+        if failed_count > 0 or skipped_zero_duration > 0:
             logging.warning(
-                f"Force alignment failed for {failed_count}/{len(user_supervisions)} user segments. "
-                f"Keeping all cuts with original text for failed alignments."
+                f"Force alignment kept original text for {failed_count}/{len(valid_user_supervisions)} failed segments "
+                f"and skipped {skipped_zero_duration} zero-duration segments."
             )
         else:
             logging.info(f"Force alignment succeeded for all {success_count} user segments.")

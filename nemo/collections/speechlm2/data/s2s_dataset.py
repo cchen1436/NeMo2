@@ -37,7 +37,9 @@ from nemo.collections.speechlm2.data.function_call import (
     _get_fc_prompt,
     extract_fc_batch_data,
     add_minimal_batch_fc_data,
+    get_fc_cut_system_prompt_word_count,
     get_fc_cut_total_prompt_tokens,
+    truncate_fc_cut_to_limits,
     resolve_fc_tokens,
     resolve_prefill_tokens,
     inject_fc_filler_responses,
@@ -291,6 +293,8 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
         self.strip_fc_text_before_toolcall = bool(cfg.get("strip_fc_text_before_toolcall", True)) if cfg is not None else True
         # Max FC token limit for filtering
         self.max_fc_lens = (cfg or {}).get("max_fc_total_tokens")
+        # Max FC system-prompt word count for filtering prompt outliers
+        self.max_fc_system_prompt_words = (cfg or {}).get("max_fc_system_prompt_words")
 
         if augment_naturalness_prob is not None:
             self.augment_naturalness_prob = augment_naturalness_prob
@@ -694,7 +698,7 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
         # Check if this is a function calling batch
         cuts = all_cuts.filter(lambda c: isinstance(c, Cut))
         is_function_calling_batch = len(cuts) > 0 and any(_is_function_calling_cut(c) for c in cuts)
-        if is_function_calling_batch:
+        if is_function_calling_batch and self.cfg.get("debug_fc", False):
             logging.info(f"[FC detect] is_function_calling_batch=True, num_cuts={len(cuts)}, "
                          f"cut_ids={[c.id for c in cuts][:3]}")
             from nemo.collections.speechlm2.models.debug import log_slyned_refusal_batch
@@ -747,48 +751,41 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
             delay_text_channel_by = self.model_cfg.get("delay_text_channel_by", 0) if self.model_cfg is not None else 0
             mcq_agent_text_delay = max(0, mcq_agent_text_delay_cfg - delay_text_channel_by)
 
-            # For function calling: per-cut filtering by system+FC token length threshold.
-            if self.max_fc_lens is not None:
-                kept_cuts = []
-                dropped_cuts = []
+            # For function calling: only truncate overlong system prompts here.
+            # Full-sequence truncation for max_fc_total_tokens happens later in model.prepare_inputs().
+            if self.max_fc_system_prompt_words is not None:
+                truncated_cuts = []
+                truncation_logs = []
+                any_truncated = False
                 for cut in all_cuts_combined:
                     if not _is_function_calling_cut(cut):
-                        kept_cuts.append(cut)
+                        truncated_cuts.append(cut)
                     else:
-                        total_tokens = get_fc_cut_total_prompt_tokens(
-                            cut, self.tokenizer, DEFAULT_FC_SYSTEM_PROMPT_TEMPLATE
+                        new_cut, trunc_info = truncate_fc_cut_to_limits(
+                            cut,
+                            tokenizer=self.tokenizer,
+                            fc_system_prompt=DEFAULT_FC_SYSTEM_PROMPT_TEMPLATE,
+                            max_system_prompt_words=self.max_fc_system_prompt_words,
+                            max_total_tokens=None,
                         )
-                        if total_tokens <= self.max_fc_lens:
-                            kept_cuts.append(cut)
-                        else:
-                            dropped_cuts.append((cut.id, total_tokens))
+                        truncated_cuts.append(new_cut)
+                        if trunc_info is not None:
+                            any_truncated = True
+                            truncation_logs.append(trunc_info)
 
-                if dropped_cuts and self.fc_log:
+                if truncation_logs and self.fc_log:
                     preview = ", ".join(
-                        f"{cut_id}({tok_cnt}>{self.max_fc_lens})" for cut_id, tok_cnt in dropped_cuts[:10]
+                        f"{info['cut_id']}({info.get('reason', 'truncate')} "
+                        f"before={info.get('total_tokens_before', info.get('system_prompt_words_before', '?'))} "
+                        f"after={info.get('total_tokens_after', info.get('system_prompt_words_after', '?'))})"
+                        for info in truncation_logs[:10]
                     )
                     logging.info(
-                        f"[FC] Filtered {len(dropped_cuts)} cuts over max_fc_total_tokens. Examples: {preview}"
+                        f"[FC] Truncated {len(truncation_logs)} cuts over FC prompt thresholds. Examples: {preview}"
                     )
 
-                if len(kept_cuts) == 0:
-                    return {
-                        "audio_data": self._create_minimal_batch(
-                            minimal_batch_fc=True,
-                            fc_drop_info={
-                                "cut_id": dropped_cuts[0][0] if dropped_cuts else "unknown",
-                                "total_prompt_tokens": int(dropped_cuts[0][1]) if dropped_cuts else -1,
-                                "max_fc_total_tokens": self.max_fc_lens,
-                                "reason": "max_fc_total_tokens_all_filtered",
-                                "num_dropped_cuts": len(dropped_cuts),
-                            },
-                        ),
-                        "text_data": None,
-                        "early_interruption_stats": None,
-                    }
-
-                if len(kept_cuts) != len(all_cuts_combined):
-                    all_cuts_combined = CutSet.from_cuts(kept_cuts)
+                if any_truncated:
+                    all_cuts_combined = CutSet.from_cuts(truncated_cuts)
 
             # Pre-decide naturalness augmentation per cut
             # This must happen before collate_system_prompt so the prompt is consistent
@@ -874,7 +871,7 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
                 )
 
             # Debug: dump FC turn layout in target_tokens
-            if is_function_calling_batch:
+            if is_function_calling_batch and self.cfg.get("debug_fc", False):
                 log_fc_target_tokens(
                     target_tokens, target_token_lens, all_cuts_combined, self.tokenizer,
                     self.agent_fc_bos_id, self.agent_fc_eos_id,
@@ -984,7 +981,6 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
                 "aug_by_noise": [getattr(cut, "aug_by_noise", True) for cut in all_cuts_combined],
                 "has_filler_response": has_filler_response,
             }
-
             # Per-batch early interruption stats for logging (model accumulates for cumulative)
             early_interruption_stats = {
                 "batch_total": batch_early_interruption_total,
@@ -1042,13 +1038,9 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
                 audio_data["agent_fc_bos_id"] = self.agent_fc_bos_id
                 audio_data["post_fc_res_delay"] = self.post_fc_res_delay
                 audio_data["prefill_post_fc_response"] = self.prefill_post_fc_response
-
                 # Inject post-FC response prefill + repeat into target_tokens during training
                 if self.prefill_post_fc_response and torch.is_grad_enabled():
-                    if not hasattr(self, '_prefill_log_count'):
-                        self._prefill_log_count = 0
-                    self._prefill_log_count += 1
-                    _should_log = (self._prefill_log_count % 100 == 1)
+                    _should_log = self.cfg.get("debug_fc", False)
 
                     if _should_log:
                         from nemo.collections.speechlm2.data.debug import (
@@ -1072,7 +1064,6 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
                         self.tokenizer,
                         self.prefill_start_id, self.prefill_end_id,
                     )
-
                     if _should_log:
                         log_target_tokens_after_prefill(
                             target_tokens, target_token_lens, self.pad_id,
@@ -1080,7 +1071,6 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
                             self.agent_fc_bos_id, self.agent_fc_eos_id,
                             self.prefill_start_id, self.prefill_end_id,
                         )
-
         text_cuts = all_cuts.filter(lambda c: isinstance(c, Formattable))
         text_data = None
         if text_cuts:
@@ -1308,7 +1298,7 @@ def collate_first_turn_audio(
 
     if not first_turn_audios:
         # If no valid audio was found, return empty tensors
-        logging.error(f"No valid audio found for any cuts with roles {roles}")
+        logging.warning(f"No valid audio found for any cuts with roles {roles}")
         return torch.empty(0), torch.empty(0)
 
     return collate_vectors(first_turn_audios, padding_value=0), torch.tensor(first_turn_audios_lens)
@@ -1512,17 +1502,19 @@ def collate_system_prompt(
         # Check if this is a function calling cut with system supervision
         is_fc_cut = _is_function_calling_cut(c)
 
-        if c.custom and c.custom.get("system_prompt", None):
-            prompt_text = c.custom["system_prompt"]
+        if c.custom and "system_prompt" in c.custom:
+            if is_fc_cut and fc_no_system_prompt:
+                no_prompt = True
+            else:
+                prompt_text = c.custom["system_prompt"]
+                if is_fc_cut and prompt_text:
+                    prompt_text = _get_fc_prompt(prompt_text, DEFAULT_FC_SYSTEM_PROMPT_TEMPLATE)
         elif is_fc_cut and len(c.supervisions) > 0 and c.supervisions[0].speaker == 'system':
             if fc_no_system_prompt:
                 # Skip system prompt for FC data when fc_no_system_prompt is set
                 no_prompt = True
             else:
-                # Function calling: use system prompt from first supervision
-                prompt_content = c.supervisions[0].text
-                # Augment tools-only prompts with full TOOLCALL/TOOL_RESPONSE instructions
-                prompt_text = _get_fc_prompt(prompt_content, DEFAULT_FC_SYSTEM_PROMPT_TEMPLATE)
+                prompt_text = _get_fc_prompt(c.supervisions[0].text, DEFAULT_FC_SYSTEM_PROMPT_TEMPLATE)
         # Check if MCQ cut with delay enabled - add MCQ system prompt
         elif mcq_agent_text_delay > 0 and _is_mcq_cut_train(c):
             prompt_text = MCQ_SYSTEM_PROMPT_DELAY
@@ -1760,13 +1752,6 @@ def _text_with_timestamps_to_ids(text: str, tokenizer: TokenizerSpec,
     text_ids = []
     text_ids, start_times, end_times, word_lens = _extract_text_and_time_tokens(text, tokenizer, _TIMESTAMP_PATTERN_STR)
     text_ids_with_timestamps = _expand_text_with_timestamps_and_word_lengths(text_ids, word_lens, start_times, end_times, available_frames_for_text, frame_rate=0.08, pad_id=pad_id, word_align_position=word_align_position)
-    
-    if random.random() < 0.1:
-        logging.info(f'text_ids_with_timestamps: {text_ids_with_timestamps}')
-        logging.info(f'text_ids: {text_ids}')
-        logging.info(f'start_times: {start_times}')
-        logging.info(f'end_times: {end_times}')
-        logging.info(f'word_lens: {word_lens}')
     return text_ids_with_timestamps
 
 

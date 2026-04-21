@@ -21,6 +21,7 @@ from typing import List
 from lhotse import compute_num_frames
 from lhotse.cut import Cut
 from lhotse import SupervisionSegment
+from lhotse.utils import fastcopy
 
 from nemo.collections.common.tokenizers import TokenizerSpec
 from nemo.collections.speechlm2.data.utils import get_pad_id, collate_and_pad, collate_and_pad_1d, collate_and_pad_2d
@@ -34,20 +35,14 @@ _logged_normalize_toolcall_example = False
 
 # Regex to find <TOOLCALL>...</TOOLCALL> blocks for argument normalization
 _TOOLCALL_BLOCK_PATTERN = re.compile(r'<TOOLCALL>(.*?)</TOOLCALL>', re.DOTALL)
+_AVAILABLE_TOOLS_BLOCK_PATTERN = re.compile(r'<AVAILABLE_TOOLS>(.*?)</AVAILABLE_TOOLS>', re.DOTALL)
 
-# Default template for augmenting function-calling system prompts that only contain <AVAILABLE_TOOLS>...</AVAILABLE_TOOLS>.
-# Use {tools_content} as placeholder for the existing tools block.
-# Literal braces in the template are escaped ({{ }}) so .format(tools_content=...) does not interpret them.
+# Canonical short FC prompt. All FC datasets are normalized to this shape before
+# tokenization so the model sees a consistent prompt regardless of the raw data format.
 DEFAULT_FC_SYSTEM_PROMPT_TEMPLATE = """You can use the following tools to assist the user if required:
 {tools_content}
 
-If you decide to call any tool(s), use the following format:
-<TOOLCALL>[{{"name": "tool_name1", "arguments": "tool_args1"}}, {{"name": "tool_name2", "arguments": "tool_args2"}}]</TOOLCALL>
-
-The user will execute tool-calls and return responses from tool(s) in this format:
-<TOOL_RESPONSE>[{{"tool_response1"}}, {{"tool_response2"}}]</TOOL_RESPONSE>
-
-Based on the tool responses, you can call additional tools if needed, correct tool calls if any errors are found, or just respond to the user."""
+You can also directly respond to the user."""
 
 DEFAULT_FC_FILLER_RESPONSES = [
     "One moment, please.",
@@ -105,6 +100,39 @@ def _fc_system_prompt_can_be_augmented(prompt_text: str) -> bool:
     return True
 
 
+def _canonicalize_fc_tools_content(prompt_text: str) -> str | None:
+    match = _AVAILABLE_TOOLS_BLOCK_PATTERN.search(prompt_text or "")
+    if match is None:
+        return None
+
+    try:
+        tools = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return None
+
+    if not isinstance(tools, list):
+        return None
+
+    simplified_tools = []
+    for tool in tools:
+        if isinstance(tool, dict):
+            name = tool.get("name", "")
+            description = tool.get("description", "")
+        else:
+            name = tool
+            description = ""
+        simplified_tools.append(
+            {
+                "name": "" if name is None else str(name),
+                "description": "" if description is None else str(description),
+            }
+        )
+
+    return "<AVAILABLE_TOOLS>" + json.dumps(
+        simplified_tools, ensure_ascii=False, separators=(",", ":")
+    ) + "</AVAILABLE_TOOLS>"
+
+
 def _augment_fc_system_prompt(prompt_text: str, template: str) -> str:
     """Wrap a tools-only system prompt with the full function-calling instruction template."""
     return template.format(tools_content=prompt_text.strip())
@@ -127,9 +155,200 @@ def _get_fc_prompt(
     Returns:
         The (possibly augmented) prompt text
     """
+    template = fc_system_prompt or DEFAULT_FC_SYSTEM_PROMPT_TEMPLATE
+    if "{tools_content}" not in template:
+        template = DEFAULT_FC_SYSTEM_PROMPT_TEMPLATE
+
+    canonical_tools_content = _canonicalize_fc_tools_content(prompt_text)
+    if canonical_tools_content is not None:
+        return _augment_fc_system_prompt(canonical_tools_content, template)
+
     if fc_system_prompt and _fc_system_prompt_can_be_augmented(prompt_text):
         prompt_text = _augment_fc_system_prompt(prompt_text, fc_system_prompt)
     return prompt_text
+
+
+def _get_fc_prompt_from_cut(
+    cut: Cut,
+    fc_system_prompt: str | None = None,
+) -> str:
+    custom = getattr(cut, "custom", None) or {}
+    if "system_prompt" in custom:
+        prompt_text = custom.get("system_prompt") or ""
+        return _get_fc_prompt(prompt_text, fc_system_prompt) if prompt_text else ""
+    if len(cut.supervisions) == 0:
+        return ""
+    prompt_text = cut.supervisions[0].text if cut.supervisions[0].speaker == 'system' else ""
+    return _get_fc_prompt(prompt_text, fc_system_prompt) if prompt_text else ""
+
+
+def _truncate_text_by_word_limit(text: str, max_words: int | None) -> tuple[str, bool, int]:
+    if max_words is None:
+        return text, False, len(re.findall(r"\S+", text or ""))
+    words = re.findall(r"\S+", text or "")
+    if len(words) <= max_words:
+        return text, False, len(words)
+    return " ".join(words[:max_words]), True, len(words)
+
+
+def _truncate_text_to_token_limit(
+    text: str,
+    tokenizer: TokenizerSpec,
+    max_tokens: int,
+) -> tuple[str, bool, int]:
+    token_ids = tokenizer.text_to_ids(text or "")
+    if len(token_ids) <= max_tokens:
+        return text, False, len(token_ids)
+    if max_tokens <= 0:
+        return "", True, len(token_ids)
+    return tokenizer.ids_to_text(token_ids[:max_tokens]), True, len(token_ids)
+
+
+def _truncate_fc_segment_to_token_limit(
+    text: str,
+    tokenizer: TokenizerSpec,
+    max_tokens: int,
+) -> tuple[str, bool, int]:
+    orig_token_count = len(tokenizer.text_to_ids(text or ""))
+    if orig_token_count <= max_tokens:
+        return text, False, orig_token_count
+
+    stripped = (text or "").strip()
+    wrapped_tags = (
+        ("<TOOLCALL>", "</TOOLCALL>"),
+        ("<TOOL_RESPONSE>", "</TOOL_RESPONSE>"),
+        ("<TOOLRESPONSE>", "</TOOLRESPONSE>"),
+    )
+    for prefix, suffix in wrapped_tags:
+        start = stripped.find(prefix)
+        end = stripped.rfind(suffix)
+        if start == -1 or end == -1 or end <= start:
+            continue
+        body_start = start + len(prefix)
+        prefix_text = stripped[:body_start]
+        body_text = stripped[body_start:end]
+        suffix_text = stripped[end:]
+        prefix_len = len(tokenizer.text_to_ids(prefix_text))
+        suffix_len = len(tokenizer.text_to_ids(suffix_text))
+        overhead = prefix_len + suffix_len
+        if max_tokens <= overhead:
+            # Keep an empty TOOLCALL/TOOL_RESPONSE shell so this supervision
+            # still behaves like a function segment in downstream logic.
+            return prefix_text + suffix_text, True, orig_token_count
+        body_budget = max_tokens - overhead
+        truncated_body, _, _ = _truncate_text_to_token_limit(body_text, tokenizer, body_budget)
+        return prefix_text + truncated_body + suffix_text, True, orig_token_count
+
+    return _truncate_text_to_token_limit(text, tokenizer, max_tokens)
+
+
+def truncate_fc_cut_to_limits(
+    cut: Cut,
+    tokenizer: TokenizerSpec,
+    fc_system_prompt: str | None = None,
+    max_system_prompt_words: int | None = None,
+    max_total_tokens: int | None = None,
+) -> tuple[Cut, dict | None]:
+    """Truncate FC prompt content in-place instead of dropping the cut.
+
+    Rules:
+    1. If system prompt exceeds ``max_system_prompt_words``, truncate only the prompt.
+    2. If total FC prompt budget exceeds ``max_total_tokens``, truncate the full FC stream
+       in order: system prompt first, then later FC-related supervision text/function content.
+    """
+    if not _is_function_calling_cut(cut) or len(cut.supervisions) == 0:
+        return cut, None
+
+    trunc_info: dict[str, int | str | bool] = {"cut_id": cut.id}
+    was_truncated = False
+
+    prompt_text = _get_fc_prompt_from_cut(cut, fc_system_prompt)
+    prompt_text, prompt_word_truncated, orig_prompt_words = _truncate_text_by_word_limit(
+        prompt_text, max_system_prompt_words
+    )
+    if prompt_word_truncated:
+        was_truncated = True
+        trunc_info["system_prompt_words_before"] = orig_prompt_words
+        trunc_info["system_prompt_words_after"] = max_system_prompt_words or 0
+
+    supervisions = list(cut.supervisions)
+    segment_refs = []
+    for sup_idx, sup in enumerate(supervisions[1:], start=1):
+        custom = getattr(sup, "custom", None) or {}
+        if (custom.get("function") or "").strip():
+            segment_refs.append((sup_idx, "function", custom.get("function") or ""))
+        elif (sup.text or "").strip():
+            segment_refs.append((sup_idx, "text", sup.text or ""))
+
+    segment_overrides: dict[int, tuple[str, str]] = {}
+    if max_total_tokens is not None:
+        remaining = max_total_tokens
+
+        if prompt_text:
+            prompt_budget = max(0, remaining - 2)
+            prompt_text, prompt_token_truncated, orig_prompt_tokens = _truncate_text_to_token_limit(
+                prompt_text, tokenizer, prompt_budget
+            )
+            if prompt_token_truncated:
+                was_truncated = True
+                trunc_info["reason"] = "max_fc_total_tokens"
+                trunc_info["total_tokens_before"] = get_fc_cut_total_prompt_tokens(
+                    cut, tokenizer, fc_system_prompt
+                )
+                trunc_info["prompt_tokens_before"] = orig_prompt_tokens
+                trunc_info["prompt_tokens_after"] = prompt_budget
+            if prompt_text:
+                remaining -= 2 + len(tokenizer.text_to_ids(prompt_text))
+
+        for seg_pos, (sup_idx, source_field, seg_text) in enumerate(segment_refs):
+            seg_overhead = 2 if seg_pos % 2 == 0 else 1
+            seg_budget = max(0, remaining - seg_overhead)
+            new_seg_text, seg_truncated, orig_seg_tokens = _truncate_fc_segment_to_token_limit(
+                seg_text, tokenizer, seg_budget
+            )
+            if seg_truncated:
+                was_truncated = True
+                trunc_info["reason"] = "max_fc_total_tokens"
+                trunc_info["total_tokens_before"] = get_fc_cut_total_prompt_tokens(
+                    cut, tokenizer, fc_system_prompt
+                )
+            segment_overrides[sup_idx] = (source_field, new_seg_text)
+            if new_seg_text:
+                remaining -= seg_overhead + len(tokenizer.text_to_ids(new_seg_text))
+            else:
+                trunc_info.setdefault("truncated_segments", 0)
+                trunc_info["truncated_segments"] += 1
+
+    if not was_truncated:
+        return cut, None
+
+    new_custom = dict(getattr(cut, "custom", None) or {})
+    new_custom["system_prompt"] = prompt_text
+    new_supervisions = []
+    for sup_idx, sup in enumerate(supervisions):
+        if sup_idx == 0:
+            new_supervisions.append(sup)
+            continue
+        if sup_idx not in segment_overrides:
+            new_supervisions.append(sup)
+            continue
+        source_field, new_text = segment_overrides[sup_idx]
+        if source_field == "function":
+            sup_custom = dict(getattr(sup, "custom", None) or {})
+            sup_custom["function"] = new_text
+            new_supervisions.append(fastcopy(sup, custom=sup_custom))
+        else:
+            new_supervisions.append(fastcopy(sup, text=new_text))
+
+    if "reason" not in trunc_info:
+        trunc_info["reason"] = "max_fc_system_prompt_words"
+    trunc_info["prompt_tokens_after"] = len(tokenizer.text_to_ids(prompt_text or ""))
+    trunc_info["total_tokens_after"] = get_fc_cut_total_prompt_tokens(
+        fastcopy(cut, supervisions=new_supervisions, custom=new_custom),
+        tokenizer,
+        fc_system_prompt,
+    )
+    return fastcopy(cut, supervisions=new_supervisions, custom=new_custom), trunc_info
 
 
 def _validate_time(input_time: float, cut_duration: float) -> float:
@@ -665,19 +884,23 @@ def extract_fc_batch_data(
     fc_post_res_lens_per_cut = []
     for cut_id, cut in enumerate(cuts):
         texts = _extract_post_fc_response_aligned(
-            cut, output_roles, debug=True,
+            cut, output_roles, debug=debug_fc,
             frame_length=frame_length, target_sample_rate=target_sample_rate,
         )
-        logging.info(
-            f"[FC extract] cut {cut_id} ({cut.id}): {len(texts)} aligned post-FC responses, "
-            f"non-empty={sum(1 for t in texts if t)}"
-        )
+        if debug_fc:
+            logging.info(
+                f"[FC extract] cut {cut_id} ({cut.id}): {len(texts)} aligned post-FC responses, "
+                f"non-empty={sum(1 for t in texts if t)}"
+            )
         cut_tokens = []
         cut_lens = []
         for turn_idx, text in enumerate(texts):
             if text:
                 ids = torch.as_tensor(tokenizer.text_to_ids(text))
-                logging.info(f"[FC extract] cut {cut_id}, turn {turn_idx}: tokenized post-FC response -> {len(ids)} tokens")
+                if debug_fc:
+                    logging.info(
+                        f"[FC extract] cut {cut_id}, turn {turn_idx}: tokenized post-FC response -> {len(ids)} tokens"
+                    )
             else:
                 ids = torch.empty(0, dtype=torch.long)
             cut_tokens.append(ids)
@@ -826,9 +1049,8 @@ def get_fc_cut_total_prompt_tokens(
         return 0
     total = 0
     # System prompt (same logic as collate_system_prompt: BOS + text + EOS)
-    prompt_text = cut.supervisions[0].text if cut.supervisions[0].speaker == 'system' else ""
+    prompt_text = _get_fc_prompt_from_cut(cut, fc_system_prompt)
     if prompt_text:
-        prompt_text = _get_fc_prompt(prompt_text, fc_system_prompt)
         total += 1 + len(tokenizer.text_to_ids(prompt_text)) + 1
     # All function-call and response segments.
     function_segments = []
@@ -844,6 +1066,19 @@ def get_fc_cut_total_prompt_tokens(
         else:
             total += 1
     return total
+
+
+def get_fc_cut_system_prompt_word_count(
+    cut: Cut,
+    fc_system_prompt: str | None = None,
+) -> int:
+    """Compute word count of the FC system prompt after prompt augmentation."""
+    if not _is_function_calling_cut(cut) or len(cut.supervisions) == 0:
+        return 0
+    prompt_text = _get_fc_prompt_from_cut(cut, fc_system_prompt)
+    if not prompt_text:
+        return 0
+    return len(re.findall(r"\S+", prompt_text))
 
 
 def resolve_fc_tokens(
@@ -929,12 +1164,6 @@ def inject_fc_filler_responses(
             continue
 
         for old_pos in fc_bos_positions:
-            # Clear original agent_fc_bos
-            target_tokens[i, old_pos] = pad_id
-            # Clear original agent_fc_eos (expected at old_pos + 1)
-            if old_pos + 1 < seq_len and target_tokens[i, old_pos + 1] == fc_eos_id:
-                target_tokens[i, old_pos + 1] = pad_id
-
             # Compute insertion position
             insert_pos = old_pos + fc_filler_response_delay
             if insert_pos >= seq_len:
@@ -950,6 +1179,12 @@ def inject_fc_filler_responses(
                     f"[_inject_fc_filler] sample {i}: eos_pos={eos_pos} >= seq_len={seq_len}, skipping"
                 )
                 continue
+
+            # Clear original agent_fc_bos only after we know the rewritten turn fits.
+            target_tokens[i, old_pos] = pad_id
+            # Clear original agent_fc_eos (expected at old_pos + 1)
+            if old_pos + 1 < seq_len and target_tokens[i, old_pos + 1] == fc_eos_id:
+                target_tokens[i, old_pos + 1] = pad_id
 
             # Sample a random filler response and tokenize
             filler_text = random.choice(fc_filler_responses)
@@ -1082,15 +1317,6 @@ def inject_fc_post_response_prefill(
             new_end = insert_pos + write_len
             if new_end > target_token_lens[i].item():
                 target_token_lens[i] = min(new_end, seq_len)
-
-            decoded_text = tokenizer.ids_to_text(text_toks.tolist()) if tokenizer is not None else "<no tokenizer>"
-            logging.info(
-                f"[FC prefill] sample {i}, turn {turn_idx}: wrote {write_len} tokens at pos {insert_pos} "
-                f"(fc_eos={eos_pos} + delay={post_fc_delay}), "
-                f"text_len={length}, total_seq_len={len(full_seq)}, "
-                f"prefill_text='{decoded_text}'"
-            )
-
 
 def _resolve_single_token(tokenizer, token_or_id, label: str) -> int:
     """Resolve a token string or integer ID to a single token ID."""

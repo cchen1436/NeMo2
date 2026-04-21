@@ -160,89 +160,62 @@ class TurnTakingMetrics:
 
 
 class FCAccMetrics:
-    """Precision/recall for tool call detection.
+    """Precision/recall for FC trigger detection.
 
-    A predicted tool call is a match if BOTH:
-      - a predicted fc_bos is within tolerance of a GT fc_bos, AND
-      - a predicted fc_eos is within tolerance of the corresponding GT fc_eos.
-    This ensures the model produced the full BOS->EOS pair, not just a stray token.
+    Validation only needs to answer one question: did the model trigger FC at
+    all?  Use presence of ``fc_bos`` as the trigger signal instead of requiring
+    a matched BOS/EOS pair.
     """
 
     def __init__(self, fc_bos_id: int, fc_eos_id: int, tolerance: int = 13):
         self.fc_bos_id = fc_bos_id
         self.fc_eos_id = fc_eos_id
         self.tolerance = tolerance
-        self.precisions = defaultdict(list)
-        self.recalls = defaultdict(list)
+        self.true_positives = defaultdict(int)
+        self.false_positives = defaultdict(int)
+        self.false_negatives = defaultdict(int)
 
     def reset(self):
-        self.precisions.clear()
-        self.recalls.clear()
+        self.true_positives.clear()
+        self.false_positives.clear()
+        self.false_negatives.clear()
         return self
 
-    def _find_pairs(self, tokens_np, bos_id, eos_id):
-        """Find (bos_pos, eos_pos) pairs: each bos matched to nearest following eos."""
-        bos_positions = np.where(tokens_np == bos_id)[0].tolist()
-        eos_positions = np.where(tokens_np == eos_id)[0].tolist()
-        pairs = []
-        used_eos = set()
-        for bos_pos in bos_positions:
-            # Find the nearest eos after this bos
-            best_eos = None
-            for eos_idx, eos_pos in enumerate(eos_positions):
-                if eos_idx not in used_eos and eos_pos > bos_pos:
-                    best_eos = (eos_idx, eos_pos)
-                    break  # First unused eos after bos
-            if best_eos is not None:
-                used_eos.add(best_eos[0])
-                pairs.append((bos_pos, best_eos[1]))
-        return pairs
+    def _has_fc_trigger(self, tokens_np):
+        return np.any(tokens_np == self.fc_bos_id)
 
     def update(self, name, target_tokens, pred_tokens):
-        """Compare fc_bos/fc_eos pairs in target vs predicted tokens."""
+        """Compare FC trigger presence in target vs predicted tokens."""
         target_np = target_tokens.cpu().numpy()
         pred_np = pred_tokens.cpu().numpy()
 
         for i in range(target_np.shape[0]):
-            gt_pairs = self._find_pairs(target_np[i], self.fc_bos_id, self.fc_eos_id)
-            pred_pairs = self._find_pairs(pred_np[i], self.fc_bos_id, self.fc_eos_id)
+            gt_has_fc = self._has_fc_trigger(target_np[i])
+            pred_has_fc = self._has_fc_trigger(pred_np[i])
 
-            if not gt_pairs and not pred_pairs:
-                continue  # No FC in either -> skip
-
-            # Match predicted pairs to GT pairs:
-            # both bos and eos must be within tolerance
-            matched = 0
-            used_gt = set()
-            for pred_bos, pred_eos in pred_pairs:
-                for j, (gt_bos, gt_eos) in enumerate(gt_pairs):
-                    if j not in used_gt:
-                        if abs(pred_bos - gt_bos) <= self.tolerance and abs(pred_eos - gt_eos) <= self.tolerance:
-                            matched += 1
-                            used_gt.add(j)
-                            break
-
-            precision = matched / len(pred_pairs) if pred_pairs else 0.0
-            recall = matched / len(gt_pairs) if gt_pairs else 0.0
-            self.precisions[name].append(precision)
-            self.recalls[name].append(recall)
+            if gt_has_fc and pred_has_fc:
+                self.true_positives[name] += 1
+            elif (not gt_has_fc) and pred_has_fc:
+                self.false_positives[name] += 1
+            elif gt_has_fc and (not pred_has_fc):
+                self.false_negatives[name] += 1
 
     def compute(self):
         metrics = {}
-        all_names = set(self.precisions.keys()) | set(self.recalls.keys())
+        all_names = (
+            set(self.true_positives.keys())
+            | set(self.false_positives.keys())
+            | set(self.false_negatives.keys())
+        )
         for name in all_names:
-            if self.precisions[name]:
-                metrics[f"fc_acc_precision_{name}"] = torch.tensor(
-                    sum(self.precisions[name]) / len(self.precisions[name]))
-            else:
-                metrics[f"fc_acc_precision_{name}"] = torch.tensor(0.0)
-            if self.recalls[name]:
-                metrics[f"fc_acc_recall_{name}"] = torch.tensor(
-                    sum(self.recalls[name]) / len(self.recalls[name]))
-            else:
-                metrics[f"fc_acc_recall_{name}"] = torch.tensor(0.0)
-        self.precisions.clear()
-        self.recalls.clear()
+            tp = self.true_positives[name]
+            fp = self.false_positives[name]
+            fn = self.false_negatives[name]
+            metrics[f"fc_acc_precision_{name}"] = torch.tensor(tp / (tp + fp) if (tp + fp) > 0 else 0.0)
+            metrics[f"fc_acc_recall_{name}"] = torch.tensor(tp / (tp + fn) if (tp + fn) > 0 else 0.0)
+        self.true_positives.clear()
+        self.false_positives.clear()
+        self.false_negatives.clear()
         return metrics
 
 
@@ -292,4 +265,3 @@ class FCFalsePositiveMetric:
         self.total.clear()
         self.false_positives.clear()
         return metrics
-
